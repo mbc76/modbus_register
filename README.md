@@ -4,14 +4,16 @@ Unlike ESPHome's built-in Modbus implementation, this component focuses on a rea
 All Modbus interactions are ported from the eModbus Library https://github.com/eModbus/eModbus
 
 ## Functions
-Continuous reading of Modbus Holding Registers, no other implementations at the moment
-all register values are 16bit uint, convert to your needed values with lambda functions.
+Continuous reading of Modbus Holding Registers, no other implementations at the moment.
+All register values are 16bit uint, convert to your needed values with lambda functions.
+```txt
 interval = none, no continuous polling, read once at startup
 interval = realtime, continuous polling slave after slave and from the beginning again
 interval = 60s, timebased polling reread this block after this time
+```
 
 Lambda functons to interact with the registers via getter API
-```lambda
+```cpp
 id.(busname).get_u16(slaveaddress, registernumber);					// get unsigned 16bit 1 register, 2 bytes
 id.(busname).get_i16(slaveaddress, registernumber);					// get signed 16bit 1 register, 2 bytes
 id.(busname).get_u32(slaveaddress, registernumber);					// get unsigned 32bit 2 register, 4 bytes
@@ -26,7 +28,7 @@ id.(busname).get_bool_u16(slaveaddress, registernumber, true value, false value)
 id.(busname).get_bool_u32(slaveaddress, registernumber, true value, false value);	// get true/false from 32 bit register, define own true/false value
 ```
 Lambda functons to interact with the registers via setter API
-```lambda
+```cpp
 id.(busname).write_u16(slaveaddress, registernumber, value);		// write unsigned 16bit 1 register, 2 bytes
 id.(busname).write_i16(slaveaddress, registernumber, value);		// write signed 16bit 1 register, 2 bytes
 id.(busname).write_u32(slaveaddress, registernumber, value);		// write unsigned 32bit 2 register, 4 bytes
