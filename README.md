@@ -425,56 +425,41 @@ sensor:
     lambda: |-
       return (float) id(left).get_slave_last_cycle_duration_ms(1);
 
+button:
+  - platform: restart
+    name: reboot
   - platform: template
-    name: Digitale Eingänge
-    device_id: slave01
-    update_interval: 1s
-    filters: 
-      - delta: 1
-    unit_of_measurement: pins
-    accuracy_decimals: 0
-    lambda: |-
-      return id(left).get_u16(1,0);
+    name: "Bus0 Dump Slaves"
+    id: button_dump_modbus0
+    on_press:
+      - lambda: |-
+          id(left).dump_registers_now();
   - platform: template
-    name: Digitale Ausgänge
-    device_id: slave01
-    update_interval: 1s
-    filters: 
-      - delta: 1
-    unit_of_measurement: pins
-    accuracy_decimals: 0
-    lambda: |-
-      return id(left).get_u16(1,20);
+    name: "Bus1 Dump Slaves"
+    id: button_dump_modbus1
+    on_press:
+      - lambda: |-
+          id(right).dump_registers_now();
   - platform: template
-    name: Analoge Eingänge
-    device_id: slave01
-    update_interval: 1s
-    filters: 
-      - delta: 1
-    unit_of_measurement: pins
-    accuracy_decimals: 0
-    lambda: |-
-      return id(left).get_u16(1,40);
+    name: "Bus1 refresh Regs"
+    id: button_readregs_modbus1
+    on_press:
+      - lambda: |-
+          id(right).refresh_registers();
   - platform: template
-    name: Analoge Ausgänge
+    name: "Dump S01 Regs"
+    id: button_dump_s01
     device_id: slave01
-    update_interval: 1s
-    filters: 
-      - delta: 1
-    unit_of_measurement: pins
-    accuracy_decimals: 0
-    lambda: |-
-      return id(left).get_u16(1,60);
+    on_press:
+      - lambda: |-
+          id(left).dump_registers_now(1);
   - platform: template
-    name: Laufzeit
+    name: "refresh S01 Regs"
+    id: button_readregs_s01
     device_id: slave01
-    update_interval: 60s
-    filters: 
-      - delta: 1
-    unit_of_measurement: s
-    accuracy_decimals: 0
-    lambda: |-
-      return id(left).get_u32(1,127);
+    on_press:
+      - lambda: |-
+          id(left).refresh_registers(1);
 
 text_sensor:
   - platform: uptime
