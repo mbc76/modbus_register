@@ -1,5 +1,5 @@
 #pragma once
-#define MODBUS_REGISTER_VERSION "0.9.0"
+#define MODBUS_REGISTER_VERSION "0.9.1"
 #include "esphome/core/component.h"
 #include "esphome/components/uart/uart.h"
 #include <vector>
@@ -10,6 +10,7 @@
 
 #include "ModbusClientRTU.h"
 #include "uart_device_stream.h"
+
 
 namespace esphome {
 namespace modbus_register {
@@ -137,6 +138,14 @@ struct ServerDef {
   uint64_t busy_total_ms{0};         			// accumulated response wait time
   uint64_t busy_window_ms{0};        			// busy time in current window
   size_t rr_realtime_reg_idx{0};  				// round-robin index over realtime register blocks
+
+  // ---- Realtime cycle state (per slave) ----
+  bool realtime_active{false};
+  uint32_t realtime_start_ms{0};
+  uint32_t realtime_last_rx_ms{0};
+  uint32_t realtime_block_count{0};      // number of realtime blocks
+  uint32_t realtime_block_done{0};       // blocks already served
+  std::vector<uint8_t> realtime_done;    // per register block
 };
 
 struct PendingWrite {
@@ -346,6 +355,12 @@ class ModbusRegister : public Component, public uart::UARTDevice {
   void log_slave_register_table_(uint8_t slave_id);
   void log_all_registers_();
   void log_all_registers_(uint8_t slave_id); // nur ein Slave
+
+  // ---- Realtime cycle (bus-level) ----
+  bool realtime_cycle_active_{false};
+  uint32_t realtime_cycle_start_ms_{0};
+  uint32_t realtime_last_cycle_duration_ms_{0};
+  uint32_t realtime_cycle_seq_{0};
 
   // ---- Write handling ----
   WriteState write_state_{WriteState::IDLE};

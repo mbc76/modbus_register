@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <string>
 
+
 namespace esphome {
 namespace modbus_register {
 
@@ -14,6 +15,7 @@ static const char *const TAG = "modbus_register";
 static constexpr uint32_t SLAVE_MAX_CONSEC_ERRORS = 10;				// ausschalten nach anzahl folgender fehler
 static constexpr uint32_t SLAVE_RETRY_INTERVAL_MS = 60000;   		// neuer versuch nach 60s slave wieder zu aktivieren
 static constexpr uint32_t SLAVE_TIMEOUT_MS = 120000;         		// 2min
+static constexpr uint32_t SLAVE_STARTUP_GRACE_MS = 15000;  			// 15s
 
 /* ===================== static instance dispatch ===================== */
 ModbusRegister *ModbusRegister::instances_[ModbusRegister::MAX_INSTANCES] = {nullptr};
@@ -387,16 +389,30 @@ void ModbusRegister::loop() {
   // finalize cycle if all enabled slaves were served and bus is currently idle
   this->cycle_finalize_if_done_(now);
 
-  // timeout detection
+  /*
+  // timeout detection (robust)
   for (auto &srv : server_) {
     if (!srv.enabled) continue;
-    if (srv.last_ok_rx > 0 && now - srv.last_ok_rx > SLAVE_TIMEOUT_MS) {
+    if (now < SLAVE_STARTUP_GRACE_MS) continue;
+
+    // 🔒 WICHTIG: Timeout gilt nur für Slaves,
+    // die mindestens einmal erfolgreich geantwortet haben
+    if (srv.last_ok_rx == 0) continue;
+  
+    if (now - srv.last_ok_rx > SLAVE_TIMEOUT_MS) {
       srv.enabled = false;
       srv.disable_reason = SlaveDisableReason::TIMEOUT;
       srv.disabled_since = now;
-      ESP_LOGE(TAG, "[Bus%u %s] DISABLED slave %u (TIMEOUT)", inst_id_, bus_name(), srv.server_id);
+  
+      ESP_LOGE(TAG,
+        "[Bus%u %s] DISABLED slave %u (TIMEOUT, last_ok=%us ago)",
+        inst_id_,
+        bus_name(),
+        srv.server_id,
+        (unsigned)((now - srv.last_ok_rx) / 1000));
     }
-  }
+  } // end // timeout detection
+  */
 
   // auto retry
   for (auto &srv : server_) {
@@ -467,44 +483,57 @@ void ModbusRegister::loop() {
     }
   } // end once + periodic
 
-  // realtime (fair / round-robin)
-  const size_t n = server_.size();
-  if (n > 0) {
-    size_t start = rr_realtime_idx_ % n;
-
-    for (size_t k = 0; k < n; k++) {
-      size_t idx = (start + k) % n;
-      auto &srv = server_[idx];
-      if (!srv.enabled) continue;
-
-      // Collect realtime blocks and run round-robin within this slave
-      const size_t m = srv.registers.size();
-      if (m == 0) continue;
-      size_t tries = 0;
-      size_t pos = srv.rr_realtime_reg_idx % m;
-
-      while (tries < m) {
-        auto &reg = srv.registers[pos];
-        pos = (pos + 1) % m;
-        tries++;
-
-        if (reg.interval_ms != INTERVAL_REALTIME) continue;
-
-        if (send_request_(srv, reg, now)) {
-          // next time continue from next reg position
-          srv.rr_realtime_reg_idx = pos;
-          // next slave next time
-          rr_realtime_idx_ = (idx + 1) % n;
-
-          if (now - vv_last_log_ms_ >= vv_log_min_interval_ms_) {
-            vv_last_log_ms_ = now;
-            ESP_LOGVV(TAG, "[Bus%u %s] READ flow: slave=%u phase=realtime",
-                      inst_id_, bus_name(), srv.server_id);
-          }
-          return;
-        }
+  // ---- ensure realtime cycle started ----
+  bool any_realtime = false;
+  for (auto &srv : server_) {
+    for (auto &reg : srv.registers) {
+      if (reg.interval_ms == INTERVAL_REALTIME) {
+        any_realtime = true;
+        break;
       }
+    }
+  }
+  
+  if (any_realtime && !realtime_cycle_active_) {
+    realtime_cycle_active_ = true;
+    realtime_cycle_start_ms_ = now;
+    realtime_cycle_seq_++;
+  
+    for (auto &srv : server_) {
+      srv.realtime_active = true;
+      srv.realtime_start_ms = now;
+      srv.realtime_last_rx_ms = 0;
+      srv.realtime_block_done = 0;
 
+      srv.realtime_done.assign(srv.registers.size(), 0);
+      srv.realtime_block_count = 0;
+
+      for (auto &reg : srv.registers)
+        if (reg.interval_ms == INTERVAL_REALTIME)
+          srv.realtime_block_count++;
+    }
+  }
+
+  // realtime scheduling (cycle-aware)
+  for (auto &srv : server_) {
+    if (!srv.enabled || !srv.realtime_active) continue;
+  
+    const size_t m = srv.registers.size();
+    for (size_t i = 0; i < m; i++) {
+      if (srv.realtime_done[i]) continue;
+  
+      auto &reg = srv.registers[i];
+      if (reg.interval_ms != INTERVAL_REALTIME) continue;
+  
+      if (send_request_(srv, reg, now)) {
+        // merken welcher Block gerade "in-flight" ist
+        last_req_block_start_ = reg.start;
+        last_req_fc_ = reg.function;
+        last_req_sid_ = srv.server_id;
+        last_req_offset_ = i;   // <-- MISSBRAUCHT hier bewusst als Block-Index
+  
+        return;
+      }
     }
   } // end realtime
 
@@ -518,102 +547,92 @@ void ModbusRegister::handle_data_(ModbusMessage msg, uint32_t token_low) {
   const uint8_t fc  = msg.getFunctionCode();
   const Error err_in_msg = msg.getError();
 
-  // ---- Exception? ----
+  // ============================================================
+  // 0) Exception / Error Response
+  // ============================================================
   if (err_in_msg != SUCCESS) {
-    // exception responses still count as RX for cycle end timing
     this->cycle_on_rx_(sid, now);
-    // account bus/slave busy even on exception response
     this->account_busy_(sid, now, true);
+
     for (auto &srv : server_) {
-      if (srv.server_id == last_req_sid_) {
-        srv.error_count++;
-        srv.consecutive_errors++;
-        if (srv.consecutive_errors >= SLAVE_MAX_CONSEC_ERRORS) {
-          srv.enabled = false;
-          srv.disable_reason = SlaveDisableReason::ERROR_THRESHOLD;
-          srv.disabled_since = now;
-          ESP_LOGE(TAG, "[Bus%u %s] DISABLED slave %u (ERROR_THRESHOLD)",
-                   inst_id_, bus_name(), srv.server_id);
-        }
-        break;
+      if (srv.server_id != last_req_sid_) continue;
+
+      srv.error_count++;
+      srv.consecutive_errors++;
+
+      if (srv.consecutive_errors >= SLAVE_MAX_CONSEC_ERRORS) {
+        srv.enabled = false;
+        srv.disable_reason = SlaveDisableReason::ERROR_THRESHOLD;
+        srv.disabled_since = now;
+        ESP_LOGE(TAG,
+                 "[Bus%u %s] DISABLED slave %u (ERROR_THRESHOLD)",
+                 inst_id_, bus_name(), srv.server_id);
       }
+      break;
     }
     return;
   }
 
-
-  // successful RX counts as RX for cycle end timing
+  // ============================================================
+  // 1) Successful RX (common)
+  // ============================================================
   this->cycle_on_rx_(sid, now);
-
-  // account busy on successful RX
   this->account_busy_(sid, now, false);
-
 
   const uint8_t *raw = msg.data();
   const uint16_t len = msg.size();
 
   // ============================================================
-  // 1) WRITE ACK (FC06 / FC10) behandeln - OHNE ByteCount Parsing
+  // 2) WRITE ACK (FC06 / FC10)
   // ============================================================
   if (write_state_ == WriteState::WRITE_SENT) {
-    // Nur ACK vom erwarteten Slave+FC akzeptieren
-    if (sid != write_sid_ || fc != write_fc_) {
-      // Andere Antworten während WRITE_SENT ignorieren (wir halten 1 outstanding)
-      return;
-    }
+    if (sid != write_sid_ || fc != write_fc_) return;
 
-    // FC06/FC10 Antwort ist mind. 6 Bytes: sid,fc,addr_hi,addr_lo,val/qty_hi,val/qty_lo
     if (len < 6) {
-      ESP_LOGW(TAG, "[Bus%u %s] WRITE ack too short len=%u",
-               inst_id_, bus_name(), (unsigned) len);
-      // Nicht hängen bleiben
+      ESP_LOGW(TAG,
+               "[Bus%u %s] WRITE ack too short len=%u",
+               inst_id_, bus_name(), (unsigned)len);
       write_state_ = WriteState::IDLE;
       write_values_.clear();
       return;
     }
 
-    // optionaler sanity check: echo address
     uint16_t echo_addr = (uint16_t(raw[2]) << 8) | raw[3];
     if (echo_addr != write_addr_) {
-      ESP_LOGW(TAG, "[Bus%u %s] WRITE ack addr mismatch got=%u expected=%u",
+      ESP_LOGW(TAG,
+               "[Bus%u %s] WRITE ack addr mismatch got=%u expected=%u",
                inst_id_, bus_name(), echo_addr, write_addr_);
-      // Wir machen trotzdem weiter, da manche Geräte hier komisch sind.
     }
 
     ESP_LOGI(TAG,
       "[Bus%u %s] WRITE ack sid=%u fc=%u addr=%u cnt=%u -> scheduling readback",
       inst_id_, bus_name(), sid, fc, write_addr_, write_count_);
 
-    // Readback (FC03) enqueuen
-    uint32_t token = ((uint32_t) inst_id_ << 28) | (seq_++ & 0x0FFFFFFF);
+    uint32_t token = ((uint32_t)inst_id_ << 28) | (seq_++ & 0x0FFFFFFF);
     Error err = mb_->addRequest(token,
                                 write_sid_,
-                                (uint8_t) ModbusFunctionCode::READ_HOLD_REGISTER,
+                                (uint8_t)ModbusFunctionCode::READ_HOLD_REGISTER,
                                 write_addr_,
                                 write_count_);
 
     if (err != SUCCESS) {
       ModbusError me(err);
       ESP_LOGE(TAG,
-        "[Bus%u %s] READBACK enqueue failed sid=%u addr=%u (%s)",
-        inst_id_, bus_name(), write_sid_, write_addr_, (const char *) me);
-
+               "[Bus%u %s] READBACK enqueue failed sid=%u addr=%u (%s)",
+               inst_id_, bus_name(), write_sid_, write_addr_, (const char *)me);
       write_state_ = WriteState::IDLE;
       write_values_.clear();
       return;
     }
 
-    // Readback-Kontext setzen (damit die ByteCount-Checks passen)
     write_state_      = WriteState::READBACK_SENT;
     last_req_sid_     = write_sid_;
-    last_req_fc_      = (uint8_t) ModbusFunctionCode::READ_HOLD_REGISTER;
+    last_req_fc_      = (uint8_t)ModbusFunctionCode::READ_HOLD_REGISTER;
     last_req_start_   = write_addr_;
     last_req_count_   = write_count_;
 
-    // ---- cycle accounting for readback request ----
     this->cycle_on_request_(write_sid_, now);
 
-    // Poll-Block-Kontext neutralisieren, damit wir NICHT versehentlich einen Block fortschreiben
     last_req_block_start_ = 0xFFFF;
     last_req_offset_      = 0;
 
@@ -621,21 +640,14 @@ void ModbusRegister::handle_data_(ModbusMessage msg, uint32_t token_low) {
   }
 
   // ============================================================
-  // 2) Ab hier: normale Reads (inkl. READBACK_SENT) mit ByteCount
+  // 3) Normal READ (FC03 / FC04)
   // ============================================================
-
-  // Nur FC03/FC04 haben ByteCount+Payload Layout
-  if (fc != (uint8_t) ModbusFunctionCode::READ_HOLD_REGISTER &&
-      fc != (uint8_t) ModbusFunctionCode::READ_INPUT_REGISTER) {
-    // Kein Write ACK mehr (oben behandelt), also ignorieren
+  if (fc != (uint8_t)ModbusFunctionCode::READ_HOLD_REGISTER &&
+      fc != (uint8_t)ModbusFunctionCode::READ_INPUT_REGISTER) {
     return;
   }
 
-  // Match expected request (für READBACK und normale Reads)
-  if (sid != last_req_sid_ || fc != last_req_fc_) {
-    return;
-  }
-
+  if (sid != last_req_sid_ || fc != last_req_fc_) return;
   if (len < 3) return;
 
   const uint8_t byte_count = raw[2];
@@ -645,7 +657,9 @@ void ModbusRegister::handle_data_(ModbusMessage msg, uint32_t token_low) {
 
   const uint8_t *payload = &raw[3];
 
-  // ---- Handle Read Requests ----
+  // ============================================================
+  // 4) Update register map + realtime block completion
+  // ============================================================
   for (auto &srv : server_) {
     if (srv.server_id != sid) continue;
 
@@ -653,23 +667,23 @@ void ModbusRegister::handle_data_(ModbusMessage msg, uint32_t token_low) {
     srv.last_ok_rx = now;
     srv.consecutive_errors = 0;
 
-    // 1) Werte in zentrale Map schreiben
     for (uint16_t i = 0; i < last_req_count_; i++) {
       uint16_t addr = last_req_start_ + i;
       if (addr < srv.reg_base) continue;
       uint16_t idx = addr - srv.reg_base;
       if (idx >= srv.reg_size) continue;
 
-      uint16_t w = (uint16_t)(payload[i * 2] << 8) | payload[i * 2 + 1];
+      uint16_t w = (uint16_t(payload[i * 2]) << 8) | payload[i * 2 + 1];
       srv.raw[idx] = w;
       srv.ts[idx] = now;
       srv.valid[idx] = 1;
     }
 
-    // 2) Poll-Block Fortschritt aktualisieren (nur wenn last_req_block_start_ gültig ist)
     if (last_req_block_start_ != 0xFFFF) {
       for (auto &reg : srv.registers) {
-        if (reg.start != last_req_block_start_ || reg.function != last_req_fc_) continue;
+        if (reg.start != last_req_block_start_ ||
+            reg.function != last_req_fc_)
+          continue;
 
         reg.update_count++;
         reg.next_offset = last_req_offset_ + last_req_count_;
@@ -682,45 +696,102 @@ void ModbusRegister::handle_data_(ModbusMessage msg, uint32_t token_low) {
       }
     }
 
-    // 3) Wenn das ein WRITE-READBACK ist: hier verifizieren
-    if (write_state_ == WriteState::READBACK_SENT &&
-        sid == write_sid_ &&
-        fc == (uint8_t) ModbusFunctionCode::READ_HOLD_REGISTER &&
-        last_req_start_ == write_addr_ &&
-        last_req_count_ == write_count_) {
+    // ---- Realtime block completion ----
+    if (srv.realtime_active) {
+      size_t block_idx = last_req_offset_;   // bewusst Block‑Index
 
-      bool ok = true;
+      if (block_idx < srv.registers.size() &&
+          srv.registers[block_idx].interval_ms == INTERVAL_REALTIME &&
+          block_idx < srv.realtime_done.size() &&
+          !srv.realtime_done[block_idx]) {
 
-      for (uint16_t i = 0; i < write_count_; i++) {
-        uint16_t addr = write_addr_ + i;
-        if (addr < srv.reg_base) continue;
-        uint16_t idx = addr - srv.reg_base;
-        if (idx >= srv.reg_size) continue;
-
-        // Für Single-Write kann write_values_ leer sein -> fallback auf write_value_
-        uint16_t expected =
-            (write_values_.size() == write_count_) ? write_values_[i]
-                                                   : (i == 0 ? write_value_ : 0);
-
-        if (srv.raw[idx] != expected) {
-          ESP_LOGE(TAG,
-            "[Bus%u %s] WRITE verify mismatch sid=%u addr=%u wrote=%u read=%u",
-            inst_id_, bus_name(), sid, addr, expected, srv.raw[idx]);
-          ok = false;
-        }
+        srv.realtime_done[block_idx] = 1;
+        srv.realtime_block_done++;
+        srv.realtime_last_rx_ms = now;
       }
-
-      if (ok) {
-        ESP_LOGI(TAG,
-          "[Bus%u %s] WRITE verified sid=%u addr=%u cnt=%u",
-          inst_id_, bus_name(), sid, write_addr_, write_count_);
-      }
-
-      write_state_ = WriteState::IDLE;
-      write_values_.clear();
     }
 
-    return;
+    break;  // srv gefunden
+  }
+
+  // ============================================================
+  // 5) REALTIME cycle finalize (bus‑weit)
+  // ============================================================
+  if (realtime_cycle_active_) {
+    bool all_done = true;
+    uint32_t rt_end_ms = 0;
+
+    for (auto &s : server_) {
+      if (!s.realtime_active) continue;
+
+      if (s.realtime_block_done < s.realtime_block_count) {
+        all_done = false;
+        break;
+      }
+      rt_end_ms = std::max(rt_end_ms, s.realtime_last_rx_ms);
+    }
+
+    if (all_done) {
+      realtime_cycle_active_ = false;
+      realtime_last_cycle_duration_ms_ =
+          (rt_end_ms >= realtime_cycle_start_ms_)
+            ? (rt_end_ms - realtime_cycle_start_ms_)
+            : 0;
+
+      realtime_cycle_seq_++;
+
+      ESP_LOGVV(TAG,
+        "[Bus%u %s] REALTIME-CYCLE end duration=%ums seq=%u",
+        inst_id_, bus_name(),
+        (unsigned)realtime_last_cycle_duration_ms_,
+        (unsigned)realtime_cycle_seq_);
+
+      for (auto &s : server_) {
+        s.realtime_active = false;
+        s.realtime_block_done = 0;
+        s.realtime_done.clear();
+      }
+    }
+  }
+
+  // ============================================================
+  // 6) WRITE‑READBACK verify
+  // ============================================================
+  if (write_state_ == WriteState::READBACK_SENT &&
+      sid == write_sid_ &&
+      fc == (uint8_t)ModbusFunctionCode::READ_HOLD_REGISTER &&
+      last_req_start_ == write_addr_ &&
+      last_req_count_ == write_count_) {
+
+    bool ok = true;
+
+    for (uint16_t i = 0; i < write_count_; i++) {
+      uint16_t addr = write_addr_ + i;
+      if (addr < server_[0].reg_base) continue;
+      uint16_t idx = addr - server_[0].reg_base;
+      if (idx >= server_[0].reg_size) continue;
+
+      uint16_t expected =
+        (write_values_.size() == write_count_)
+          ? write_values_[i]
+          : (i == 0 ? write_value_ : 0);
+
+      if (server_[0].raw[idx] != expected) {
+        ESP_LOGE(TAG,
+          "[Bus%u %s] WRITE verify mismatch sid=%u addr=%u wrote=%u read=%u",
+          inst_id_, bus_name(), sid, addr, expected, server_[0].raw[idx]);
+        ok = false;
+      }
+    }
+
+    if (ok) {
+      ESP_LOGI(TAG,
+        "[Bus%u %s] WRITE verified sid=%u addr=%u cnt=%u",
+        inst_id_, bus_name(), sid, write_addr_, write_count_);
+    }
+
+    write_state_ = WriteState::IDLE;
+    write_values_.clear();
   }
 }
 
