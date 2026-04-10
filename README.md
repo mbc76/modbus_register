@@ -11,6 +11,7 @@ interval = realtime, continuous polling slave after slave and from the beginning
 interval = 60s, timebased polling reread this block after this time
 
 Lambda functons to interact with the registers via getter API
+```lambda
 id.(busname).get_u16(slaveaddress, registernumber);					// get unsigned 16bit 1 register, 2 bytes
 id.(busname).get_i16(slaveaddress, registernumber);					// get signed 16bit 1 register, 2 bytes
 id.(busname).get_u32(slaveaddress, registernumber);					// get unsigned 32bit 2 register, 4 bytes
@@ -23,8 +24,9 @@ id.(busname).get_bool_u16(slaveaddress, registernumber);			// get true/false fro
 id.(busname).get_bool_u32(slaveaddress, registernumber);			// get true/false from 32 bit register
 id.(busname).get_bool_u16(slaveaddress, registernumber, true value, false value);	// get true/false from 16 bit register, define own true/false value
 id.(busname).get_bool_u32(slaveaddress, registernumber, true value, false value);	// get true/false from 32 bit register, define own true/false value
-
+```
 Lambda functons to interact with the registers via setter API
+```lambda
 id.(busname).write_u16(slaveaddress, registernumber, value);		// write unsigned 16bit 1 register, 2 bytes
 id.(busname).write_i16(slaveaddress, registernumber, value);		// write signed 16bit 1 register, 2 bytes
 id.(busname).write_u32(slaveaddress, registernumber, value);		// write unsigned 32bit 2 register, 4 bytes
@@ -33,31 +35,37 @@ id.(busname).write_u64(slaveaddress, registernumber, value);		// write unsigned 
 id.(busname).write_i64(slaveaddress, registernumber, value);		// write signed 64bit 4 register, 8 bytes
 id.(busname).write_float(slaveaddress, registernumber, value);		// write float 32bit 2 register, 4 bytes
 id.(busname).write_double(slaveaddress, registernumber, value);		// write double float 64bit 4 register, 8 bytes
-
+```
 
 ## Installation and configuration
 with YAML definitions
 
 ### Automatically 
 1. YAML definition
+```yaml
 external_components:
   - source:
       type: git
       url: https://github.com/mbc76/modbus_register
     components: [ modbus_register ]
-	
+```	
 ### Manually
 1. copy `modbus_register` file to:
+```yaml
 config/esphome/custom_components/modbus_register/
-									
+```
+
 2. YAML definition									
+```yaml
 external_components:
   - source:
       type: local
       path: ./components
+```
 
 ## Configuration
 1. define UARTs for Modbus RTU Comunication
+```yaml
 uart:
   - id: ser1                  		# Modbus0 linkes Modul
     tx_pin: GPIO16            		# GPIO16 schwarz auf TX Modul
@@ -66,8 +74,6 @@ uart:
     stop_bits: 2
     parity: NONE
     rx_buffer_size: 512
-    #debug:
-    #  direction: RX           		 # BOTH, RX, TX
       
   - id: ser2                  		# Modbus1 rechtes Modul
     tx_pin: GPIO15            		# GPIO15 Gelb TX Modul
@@ -76,10 +82,10 @@ uart:
     stop_bits: 2
     parity: NONE
     rx_buffer_size: 512
-    #debug:
-    #  direction: RX          		 # BOTH, RX, TX
+```
 
 2. define Modbus busses
+```yaml
 modbus_register:
   - id: left                  		# BUS Name
     uart_id: ser1             		# UART Name from UART YAML Part
@@ -96,8 +102,10 @@ modbus_register:
     bus_delay: 10ms            		# globaler Inter-Frame-Delay (userInterval)
     bus_timeout: 1000ms        		# eModbus setTimeout()
     bus_idswitch_delay: 0ms   		# Extra-Delay bei Slave-Wechsel
+```
 
 3. define Slaves with Registers
+```yaml
 modbus_register:
   - id: left                  		# BUS Name
     uart_id: ser1             		# UART Name from UART YAML Part
@@ -150,8 +158,10 @@ modbus_register:
             count: 9				# number of registers
             interval: realtime		# interval realtime = continuous polling
             function: holding		# function code holding 
-	
+```
+
 4. Define template sensors/switches to interact with the registers
+```yaml
 binary_sensor:
   - platform: template
     name: Reedsensor
@@ -230,8 +240,10 @@ switch:
       - lambda: |-
           id(right).write_u16(14, 25, 0);
 
+```
 
 5. Optionally, define BUS Control Sensors and switches
+```
 select:
   - platform: logger
     name: "Debug Level"
@@ -521,7 +533,7 @@ switch:
     turn_off_action:
       - lambda: |-
           id(left).write_u16(1, 159, 0);
-
+```
 
 ## Support / Fehler melden
 
