@@ -755,45 +755,75 @@ void ModbusRegister::handle_data_(ModbusMessage msg, uint32_t token_low) {
   }
 
   // ============================================================
-  // 6) WRITE‑READBACK verify
+  // 6) WRITE‑READBACK verify (FIXED: verify against correct slave map)
   // ============================================================
   if (write_state_ == WriteState::READBACK_SENT &&
-      sid == write_sid_ &&
-      fc == (uint8_t)ModbusFunctionCode::READ_HOLD_REGISTER &&
-      last_req_start_ == write_addr_ &&
-      last_req_count_ == write_count_) {
+    sid == write_sid_ &&
+    fc == (uint8_t) ModbusFunctionCode::READ_HOLD_REGISTER &&
+    last_req_start_ == write_addr_ &&
+    last_req_count_ == write_count_) {
 
+    // Find the correct server map for this sid
+    ServerDef *wsrv = nullptr;
+    for (auto &s : server_) {
+      if (s.server_id == sid) { wsrv = &s; break; }
+    }
+
+    if (wsrv == nullptr) {
+    ESP_LOGE(TAG,
+      "[Bus%u %s] WRITE verify failed: server map not found for sid=%u",
+      inst_id_, bus_name(), sid);
+    // still end write state to avoid deadlock
+    write_state_ = WriteState::IDLE;
+    write_values_.clear();
+      return;
+    }
+  
     bool ok = true;
-
+  
     for (uint16_t i = 0; i < write_count_; i++) {
       uint16_t addr = write_addr_ + i;
-      if (addr < server_[0].reg_base) continue;
-      uint16_t idx = addr - server_[0].reg_base;
-      if (idx >= server_[0].reg_size) continue;
-
+  
+      if (addr < wsrv->reg_base) {
+        ESP_LOGW(TAG,
+          "[Bus%u %s] WRITE verify skip (addr below reg_base) sid=%u addr=%u base=%u",
+          inst_id_, bus_name(), sid, addr, wsrv->reg_base);
+        continue;
+      }
+  
+      uint16_t idx = addr - wsrv->reg_base;
+      if (idx >= wsrv->reg_size) {
+        ESP_LOGW(TAG,
+          "[Bus%u %s] WRITE verify skip (addr out of map) sid=%u addr=%u idx=%u size=%u",
+          inst_id_, bus_name(), sid, addr, idx, wsrv->reg_size);
+        continue;
+      }
+  
       uint16_t expected =
-        (write_values_.size() == write_count_)
-          ? write_values_[i]
-          : (i == 0 ? write_value_ : 0);
-
-      if (server_[0].raw[idx] != expected) {
+        (write_values_.size() == write_count_) ? write_values_[i]
+                                              : (i == 0 ? write_value_ : 0);
+  
+      uint16_t got = wsrv->raw[idx];
+  
+      if (got != expected) {
         ESP_LOGE(TAG,
           "[Bus%u %s] WRITE verify mismatch sid=%u addr=%u wrote=%u read=%u",
-          inst_id_, bus_name(), sid, addr, expected, server_[0].raw[idx]);
+          inst_id_, bus_name(), sid, addr, expected, got);
         ok = false;
       }
     }
-
+  
     if (ok) {
       ESP_LOGI(TAG,
         "[Bus%u %s] WRITE verified sid=%u addr=%u cnt=%u",
         inst_id_, bus_name(), sid, write_addr_, write_count_);
     }
-
+  
     write_state_ = WriteState::IDLE;
     write_values_.clear();
   }
-}
+
+} // end handle_data
 
 /* ===================== TX ===================== */
 bool ModbusRegister::write_register(uint8_t slave_id,			// write single register
@@ -1158,64 +1188,85 @@ void ModbusRegister::cycle_finalize_if_done_(uint32_t now) {
   if (bus_cycle_served_count_ < bus_cycle_enabled_count_) return;
 
   // IMPORTANT: Do not finalize a cycle before we have at least one RX timestamp.
-  // Some eModbus implementations may report pendingRequests()==0 once the worker
-  // dequeues the request, even if the response hasn't arrived yet.
   if (bus_cycle_last_rx_ms_ == 0) {
-    ESP_LOGVV(TAG, "[Bus%u %s] CYCLE finalize skipped (no RX yet)", inst_id_, bus_name());
+    ESP_LOGVV(TAG, "[Bus%u %s] CYCLE finalize skipped (no RX yet)",
+              inst_id_, bus_name());
     return;
+  }
+
+  // ============================================================
+  // ✅ NEW: ensure every active slave has at least one RX
+  // ============================================================
+  for (const auto &s : server_) {
+    if (!s.cycle_active) continue;
+
+    if (s.cycle_last_rx_ms == 0) {
+      ESP_LOGVV(TAG,
+        "[Bus%u %s] CYCLE finalize delayed (slave %u has no RX yet)",
+        inst_id_, bus_name(), s.server_id);
+      return;
+    }
   }
 
   // we are in loop() with pendingRequests()==0 and write_state==IDLE already
   const uint32_t end_ms = bus_cycle_last_rx_ms_;
-  const uint32_t dur_ms = (end_ms >= bus_cycle_start_ms_) ? (end_ms - bus_cycle_start_ms_) : 0;
+  const uint32_t dur_ms =
+      (end_ms >= bus_cycle_start_ms_) ? (end_ms - bus_cycle_start_ms_) : 0;
 
   // store into members used by getters
   bus_last_cycle_duration_ms_ = dur_ms;
-  bus_last_cycle_req_count_ = bus_cycle_req_count_;
+  bus_last_cycle_req_count_   = bus_cycle_req_count_;
   bus_cycle_seq_++;
-  
-  bus_cycle_total_ms_ += bus_last_cycle_duration_ms_;
+
+  bus_cycle_total_ms_        += bus_last_cycle_duration_ms_;
   bus_cycle_total_req_count_ += bus_last_cycle_req_count_;
 
-  ESP_LOGVV(TAG, "[Bus%u %s] CYCLE end duration=%ums reqs=%u",
-            inst_id_, bus_name(),
-            (unsigned)bus_last_cycle_duration_ms_,
-            (unsigned)bus_last_cycle_req_count_);
+  ESP_LOGVV(TAG,
+    "[Bus%u %s] CYCLE end duration=%ums reqs=%u",
+    inst_id_, bus_name(),
+    (unsigned)bus_last_cycle_duration_ms_,
+    (unsigned)bus_last_cycle_req_count_);
 
-
-  // extra diagnostic: show member value + address + seq
-  ESP_LOGVV(TAG, "[Bus%u %s] CYCLE stored duration=%u (addr=%p) seq=%u",
-            inst_id_, bus_name(),
-            (unsigned)bus_last_cycle_duration_ms_,
-            (void*)&bus_last_cycle_duration_ms_,
-            (unsigned)bus_cycle_seq_);
+  // extra diagnostic
+  ESP_LOGVV(TAG,
+    "[Bus%u %s] CYCLE stored duration=%u seq=%u",
+    inst_id_, bus_name(),
+    (unsigned)bus_last_cycle_duration_ms_,
+    (unsigned)bus_cycle_seq_);
 
   // finalize per-slave cycle metrics
   for (auto &s : server_) {
     if (!s.cycle_active) continue;
-    uint32_t s_end = (s.cycle_last_rx_ms > 0) ? s.cycle_last_rx_ms : end_ms;
-    s.last_cycle_duration_ms = (s_end >= s.cycle_start_ms) ? (s_end - s.cycle_start_ms) : 0;
+
+    // now guaranteed: s.cycle_last_rx_ms > 0
+    uint32_t s_end = s.cycle_last_rx_ms;
+
+    s.last_cycle_duration_ms =
+        (s_end >= s.cycle_start_ms) ? (s_end - s.cycle_start_ms) : 0;
+
     s.last_cycle_req_count = s.cycle_req_count;
-    s.cycle_total_ms += s.last_cycle_duration_ms;
+    s.cycle_total_ms       += s.last_cycle_duration_ms;
     s.cycle_total_req_count += s.last_cycle_req_count;
 
-    ESP_LOGVV(TAG, "[Bus%u %s] CYCLE slave=%u end duration=%ums reqs=%u",
-              inst_id_, bus_name(), s.server_id,
-              (unsigned)s.last_cycle_duration_ms,
-              (unsigned)s.last_cycle_req_count);
+    ESP_LOGVV(TAG,
+      "[Bus%u %s] CYCLE slave=%u end duration=%ums reqs=%u",
+      inst_id_, bus_name(), s.server_id,
+      (unsigned)s.last_cycle_duration_ms,
+      (unsigned)s.last_cycle_req_count);
 
-    s.cycle_active = false;
-    s.cycle_start_ms = 0;
+    // reset slave cycle state
+    s.cycle_active     = false;
+    s.cycle_start_ms   = 0;
     s.cycle_last_rx_ms = 0;
-    s.cycle_req_count = 0;
+    s.cycle_req_count  = 0;
   }
 
   // reset bus cycle state
-  bus_cycle_active_ = false;
-  bus_cycle_start_ms_ = 0;
-  bus_cycle_last_rx_ms_ = 0;
-  bus_cycle_req_count_ = 0;
-  bus_cycle_served_count_ = 0;
+  bus_cycle_active_        = false;
+  bus_cycle_start_ms_      = 0;
+  bus_cycle_last_rx_ms_    = 0;
+  bus_cycle_req_count_     = 0;
+  bus_cycle_served_count_  = 0;
   bus_cycle_enabled_count_ = 0;
   std::fill(bus_cycle_served_.begin(), bus_cycle_served_.end(), 0);
 }
@@ -1226,7 +1277,7 @@ uint32_t ModbusRegister::get_bus_last_cycle_duration_ms() const {
             (unsigned)bus_last_cycle_duration_ms_,
             (unsigned)bus_cycle_seq_);
   return bus_last_cycle_duration_ms_;
-}
+} // end get_bus_last_cycle_duration_ms
 
 /* ===================== logging ===================== */
 void ModbusRegister::log_slave_register_table_(uint8_t slave_id) {

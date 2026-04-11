@@ -1,5 +1,5 @@
 #pragma once
-#define MODBUS_REGISTER_VERSION "0.9.1"
+#define MODBUS_REGISTER_VERSION "0.9.2"
 #include "esphome/core/component.h"
 #include "esphome/components/uart/uart.h"
 #include <vector>
