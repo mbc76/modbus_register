@@ -1070,7 +1070,7 @@ void ModbusRegister::handle_error_(Error error, uint32_t token_low) {
   // ---- Fehler loggen ----
   ModbusError me(error);
   ESP_LOGW(TAG,
-           "[Bus%u %s] ERROR token=%08X sid=%u (%s)%s",
+           "[Bus%u %s] ERROR token=%08lX sid=%u (%s)%s",
            inst_id_, bus_name(), token_low, target_sid, (const char *)me,
            write_active ? " [write_active]" : "");
 
@@ -1438,7 +1438,7 @@ void ModbusRegister::log_stats_table_(uint32_t now) {
     }
 
     ESP_LOGI(TAG,
-      "%-6u %-6s %-10u %-8u %-8u %-8.1f %-10s %-6u",
+      "%-6u %-6s %-10lu %-8lu %-8lu %-8.1f %-10s %-6lu",
       srv.server_id,
       state,
       srv.request_count,
@@ -1458,7 +1458,7 @@ void ModbusRegister::log_stats_table_(uint32_t now) {
     // ---- Disable reason separat ausgeben ----
     if (!srv.enabled) {
       ESP_LOGI(TAG,
-        "       ↳ disabled_reason=%s since=%us",
+        "       ↳ disabled_reason=%s since=%lus",
         reason,
         srv.disabled_since ? (now - srv.disabled_since) / 1000 : 0);
     }
